@@ -1,9 +1,8 @@
 // api/doctoralia.js — Integração com Doctoralia/DocPlanner API
-// Token Bearer com auto-refresh via credenciais quando expira.
-// Env vars necessárias:
-//   DOCTORALIA_TOKEN   — token inicial (fallback caso R2 ainda não tenha)
-//   DOCTORALIA_EMAIL   — email de login da clínica no Doctoralia
-//   DOCTORALIA_PASSWORD— senha de login
+// Token Bearer lido da sessão do navegador mestre (VPS 24h, logado na Doctoralia): MongoDB, banco padrão da
+// MONGODB_URI, coleção sessoes_navegador. Este app NÃO faz login (logins repetidos derrubam a sessão).
+// Também expõe GET /api/sessao?sistema=codental|doctoralia (rewrite em vercel.json → ?action=sessao) para as
+// extensões, protegido por X-Internal-Key (INTERNAL_API_KEY).
 
 import { MongoClient } from "mongodb";
 
@@ -12,7 +11,7 @@ const FACILITY_ID = 311940;
 
 // Cache em memória (dura enquanto a lambda está quente)
 let _insuranceCache = null;
-let _tokenCache     = null;
+let _tokenCache     = null; // { token, at }
 let _mongoClient    = null;
 
 async function getDb() {
@@ -23,89 +22,41 @@ async function getDb() {
   return _mongoClient.db("clinica");
 }
 
-// ── Gerenciamento de token ────────────────────────────────────────
+// ── Sessão do navegador mestre ────────────────────────────────────
 
-async function getToken() {
-  // 1. Cache em memória
-  if (_tokenCache) return _tokenCache;
+const AVISO_SESSAO_EXPIRADA = "Sessão do navegador mestre expirou — relogar no VPS";
+const SESSAO_CACHE_MS = 2 * 60 * 1000; // cache em memória de no máximo 2 min
+const SISTEMAS = ["codental", "doctoralia"];
 
-  // 2. MongoDB
-  try {
-    const db  = await getDb();
-    const doc = await db.collection("config").findOne({ _id: "doctoralia_token" });
-    if (doc?.token) {
-      _tokenCache = doc.token;
-      return doc.token;
-    }
-  } catch (e) {
-    console.warn("[doctoralia] Erro ao ler token do MongoDB:", e.message);
-  }
-
-  // 3. Fallback: env var do Vercel
-  return process.env.DOCTORALIA_TOKEN || "";
+function sessaoExpirada(detalhe) {
+  console.error(`[doctoralia] ${AVISO_SESSAO_EXPIRADA}${detalhe ? ` (${detalhe})` : ""}`);
+  const e = new Error(AVISO_SESSAO_EXPIRADA);
+  e.sessaoExpirada = true;
+  return e;
 }
 
-async function saveToken(token) {
-  _tokenCache = token;
-  try {
-    const db = await getDb();
-    await db.collection("config").updateOne(
-      { _id: "doctoralia_token" },
-      { $set: { token, savedAt: new Date() } },
-      { upsert: true }
-    );
-    console.log("[doctoralia] Token salvo no MongoDB.");
-  } catch (e) {
-    console.warn("[doctoralia] Erro ao salvar token no MongoDB:", e.message);
-  }
+/** Documento do sistema em sessoes_navegador (banco padrão da URI). */
+async function lerSessao(sistema) {
+  await getDb(); // conecta _mongoClient
+  const doc = await _mongoClient.db().collection("sessoes_navegador").findOne({ _id: sistema });
+  if (!doc) throw sessaoExpirada(`${sistema}: sem documento em sessoes_navegador`);
+  if (doc.valido === false) throw sessaoExpirada(`${sistema}: valido: false`);
+  return doc;
 }
 
-async function loginAndRefreshToken() {
-  const email    = process.env.DOCTORALIA_EMAIL;
-  const password = process.env.DOCTORALIA_PASSWORD;
-  if (!email || !password) {
-    throw new Error("DOCTORALIA_EMAIL e DOCTORALIA_PASSWORD não configurados no Vercel");
-  }
-
-  console.log("[doctoralia] Token expirado — fazendo login para renovar...");
-
-  const r = await fetch(`${BASE_URL}/api/auth`, {
-    method:  "POST",
-    headers: {
-      "accept":          "application/json, text/plain, */*",
-      "accept-language": "pt-BR,pt;q=0.9",
-      "content-type":    "application/json",
-      "origin":          BASE_URL,
-      "referer":         `${BASE_URL}/`,
-      "x-country-id":    "BR",
-      "x-user-type":     "medicalcenter",
-      "user-agent":      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36",
-    },
-    body: JSON.stringify({ login: email, password }),
-  });
-
-  if (!r.ok) {
-    const txt = await r.text().catch(() => "");
-    throw new Error(`Login Doctoralia falhou (${r.status}): ${txt.slice(0, 200)}`);
-  }
-
-  const data = await r.json();
-  // O token pode vir em data.token, data.access_token ou header Authorization
-  const newToken = data.token || data.access_token || data.authToken || data.bearer;
-  if (!newToken) {
-    console.warn("[doctoralia] Resposta do login:", JSON.stringify(data).slice(0, 300));
-    throw new Error("Login OK mas token não encontrado na resposta — verifique o campo retornado");
-  }
-
-  await saveToken(newToken);
-  console.log("[doctoralia] Token renovado com sucesso.");
-  return newToken;
+async function getToken({ force = false } = {}) {
+  if (!force && _tokenCache && Date.now() - _tokenCache.at < SESSAO_CACHE_MS) return _tokenCache.token;
+  const doc = await lerSessao("doctoralia");
+  const token = String(doc.token || "").replace(/^bearer\s+/i, "").trim();
+  if (!token) throw sessaoExpirada("doctoralia: sem token");
+  _tokenCache = { token, at: Date.now() };
+  return token;
 }
 
 // ── Headers com token atual ───────────────────────────────────────
 
-async function docHeaders() {
-  const token = await getToken();
+async function docHeaders(force = false) {
+  const token = await getToken({ force });
   return {
     "accept":          "application/json, text/plain, */*",
     "accept-language": "pt-BR,pt;q=0.9",
@@ -120,20 +71,15 @@ async function docHeaders() {
   };
 }
 
-// ── Fetch com auto-retry após refresh de token ────────────────────
+// ── Fetch: 401/403 → relê a sessão do Mongo; se persistir, aviso (nunca faz login) ──
 
-async function docFetch(url, options = {}, retried = false) {
-  const headers = await docHeaders();
-  const r = await fetch(url, { ...options, headers: { ...headers, ...(options.headers || {}) } });
-
-  if ((r.status === 401 || r.status === 403) && !retried) {
-    // Limpa cache e tenta renovar token
+async function docFetch(url, options = {}) {
+  let r = await fetch(url, { ...options, headers: { ...(await docHeaders()), ...(options.headers || {}) } });
+  if (r.status === 401 || r.status === 403) {
     _tokenCache = null;
-    const newToken = await loginAndRefreshToken();
-    // Retry com novo token
-    return docFetch(url, options, true);
+    r = await fetch(url, { ...options, headers: { ...(await docHeaders(true)), ...(options.headers || {}) } });
+    if (r.status === 401 || r.status === 403) throw sessaoExpirada(`doctoralia: HTTP ${r.status} em ${new URL(url).pathname}`);
   }
-
   return r;
 }
 
@@ -317,18 +263,32 @@ export default async function handler(req, res) {
 
   const { action } = req.query;
 
-  // ── Salvar token (chamado pela extensão Chrome) ──────────────────
-  // POST /api/doctoralia?action=token
-  // Header: X-Internal-Key
-  // Body: { token: "bearer xxx..." }
-  if (action === "token" && req.method === "POST") {
-    const { token } = req.body || {};
-    if (!token || typeof token !== "string" || token.length < 20) {
-      return res.status(400).json({ error: "token inválido" });
+  // ── Sessão do navegador mestre para as extensões ─────────────────
+  // GET /api/sessao?sistema=codental|doctoralia  (rewrite → /api/doctoralia?action=sessao)   Header: X-Internal-Key
+  if (action === "sessao") {
+    res.setHeader("Cache-Control", "no-store");
+    if (req.method !== "GET") return res.status(405).json({ ok: false, error: "Use GET" });
+    const sistema = String(req.query.sistema || "").toLowerCase();
+    if (!SISTEMAS.includes(sistema)) return res.status(400).json({ ok: false, error: "sistema deve ser codental ou doctoralia" });
+    try {
+      const doc = await lerSessao(sistema);
+      if (sistema === "doctoralia") {
+        const token = String(doc.token || "").replace(/^bearer\s+/i, "").trim();
+        if (!token) throw sessaoExpirada("doctoralia: sem token");
+        return res.status(200).json({ ok: true, sistema, token, cookie: doc.cookie || "", atualizado_em: doc.atualizado_em || null });
+      }
+      if (!doc.cookie) throw sessaoExpirada("codental: sem cookie");
+      return res.status(200).json({ ok: true, sistema, cookie: doc.cookie, cookies: doc.cookies || [], atualizado_em: doc.atualizado_em || null });
+    } catch (e) {
+      if (e.sessaoExpirada) return res.status(503).json({ ok: false, sistema, error: AVISO_SESSAO_EXPIRADA });
+      console.error("[sessao]", e.message);
+      return res.status(500).json({ ok: false, sistema, error: "Falha ao ler a sessão" });
     }
-    _tokenCache = null; // limpa cache para usar o novo
-    await saveToken(token.replace(/^bearer\s+/i, "").trim());
-    return res.status(200).json({ ok: true });
+  }
+
+  // ── Antes: a extensão enviava o token capturado. Agora só o navegador mestre fornece a sessão. ──
+  if (action === "token") {
+    return res.status(410).json({ ok: false, error: "Token da Doctoralia agora vem só do navegador mestre (VPS)." });
   }
 
   // ── Verificar/renovar token ──────────────────────────────────────

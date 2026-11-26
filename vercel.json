@@ -1,0 +1,5 @@
+{
+  "rewrites": [
+    { "source": "/api/sessao", "destination": "/api/doctoralia?action=sessao" }
+  ]
+}

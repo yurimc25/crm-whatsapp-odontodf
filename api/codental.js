@@ -58,24 +58,55 @@ function resolvePlanId(convenio) {
   return match?.id || "19304";
 }
 
-// Cache de sessão em memória — evita hit no MongoDB a cada request
+// ── Sessão do navegador mestre ────────────────────────────────────
+// Um navegador "mestre" (VPS 24h) fica logado no Codental e grava a sessão no MongoDB (banco padrão da URI),
+// coleção sessoes_navegador, _id "codental": { valido, cookie, cookies, atualizado_em }. Este app NÃO faz login.
+// Cache em memória de no máximo 2 min; 401/403 → relê do Mongo; se persistir, avisa para relogar no VPS.
+const AVISO_SESSAO_EXPIRADA = "Sessão do navegador mestre expirou — relogar no VPS";
+const SESSION_CACHE_TTL = 2 * 60 * 1000; // 2 minutos
 let _sessionCache = null;
 let _sessionCacheTs = 0;
-const SESSION_CACHE_TTL = 5 * 60 * 1000; // 5 minutos
 
-async function getSession() {
+function sessaoExpirada(detalhe) {
+  console.error(`[codental] ${AVISO_SESSAO_EXPIRADA}${detalhe ? ` (${detalhe})` : ""}`);
+  const e = new Error(AVISO_SESSAO_EXPIRADA);
+  e.sessaoExpirada = true;
+  return e;
+}
+
+function invalidateSession() { _sessionCache = null; _sessionCacheTs = 0; }
+
+// O mestre grava só o Cookie; o CSRF (exigido nos POSTs) sai da meta csrf-token de uma página autenticada.
+async function csrfDaSessao(cookie) {
+  const r = await fetch(`${APP_BASE}/patients`, {
+    headers: { "Cookie": cookie, "User-Agent": UA, "Accept": "text/html,application/xhtml+xml" },
+    redirect: "follow",
+  });
+  if (r.status === 401 || r.status === 403 || /\/(login|sign_in)\b/.test(r.url || "")) return null;
+  if (!r.ok) throw new Error(`Codental HTTP ${r.status} ao abrir /patients`);
+  const html = await r.text();
+  const m = html.match(/name="csrf-token"[^>]+content="([^"]+)"/i) || html.match(/content="([^"]+)"[^>]+name="csrf-token"/i);
+  return m ? m[1] : null;
+}
+
+async function getSession({ force = false } = {}) {
   const now = Date.now();
-  if (_sessionCache && (now - _sessionCacheTs) < SESSION_CACHE_TTL) {
+  if (!force && _sessionCache && (now - _sessionCacheTs) < SESSION_CACHE_TTL) {
     return _sessionCache;
   }
-  const db = await getDb();
-  const doc = await db.collection("settings").findOne({ _id: "codental_session" });
-  if (!doc?.cookie || !doc?.csrf) {
-    throw new Error("Sem sessão Codental no MongoDB. GitHub Actions não rodou?");
+  for (let i = 0; i < 2; i++) {
+    await getDb(); // conecta _client
+    const doc = await _client.db().collection("sessoes_navegador").findOne({ _id: "codental" });
+    if (!doc?.cookie) throw sessaoExpirada("sem sessão em sessoes_navegador");
+    if (doc.valido === false) throw sessaoExpirada("valido: false");
+    const csrf = await csrfDaSessao(doc.cookie);
+    if (csrf) {
+      _sessionCache = { cookie: doc.cookie, csrf };
+      _sessionCacheTs = Date.now();
+      return _sessionCache;
+    }
   }
-  _sessionCache = { cookie: doc.cookie, csrf: doc.csrf };
-  _sessionCacheTs = now;
-  return _sessionCache;
+  throw sessaoExpirada("o cookie salvo não abre o Codental");
 }
 
 function authHeaders(session) {
@@ -88,24 +119,33 @@ function authHeaders(session) {
   };
 }
 
-async function codentalFetch(path, session) {
-  const r = await fetch(`${APP_BASE}${path}`, { headers: authHeaders(session) });
-  if (r.status === 401 || r.status === 403) throw new Error("Sessão Codental expirada");
+// GET autenticado: 401/403 → relê a sessão do Mongo e tenta de novo; se persistir, aviso de sessão expirada.
+// `session` é atualizado no lugar, para os passos seguintes da mesma ação usarem a sessão relida.
+async function fetchComSessao(path, session, build) {
+  let r = await fetch(`${APP_BASE}${path}`, build(session));
+  if (r.status === 401 || r.status === 403) {
+    invalidateSession();
+    Object.assign(session, await getSession({ force: true }));
+    r = await fetch(`${APP_BASE}${path}`, build(session));
+    if (r.status === 401 || r.status === 403) throw sessaoExpirada(`HTTP ${r.status} em ${path.split("?")[0]}`);
+  }
   return r;
+}
+
+async function codentalFetch(path, session) {
+  return fetchComSessao(path, session, s => ({ headers: authHeaders(s) }));
 }
 
 // Para endpoints que retornam HTML (evolutions, uploads) — Accept: text/html
 async function codentalFetchHtml(path, session) {
-  const r = await fetch(`${APP_BASE}${path}`, {
+  return fetchComSessao(path, session, s => ({
     headers: {
       "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-      "Cookie": session.cookie,
+      "Cookie": s.cookie,
       "User-Agent": UA,
       "Referer": `${APP_BASE}/patients`,
     },
-  });
-  if (r.status === 401 || r.status === 403) throw new Error("Sessão Codental expirada");
-  return r;
+  }));
 }
 
 module.exports = async function handler(req, res) {
@@ -191,7 +231,7 @@ module.exports = async function handler(req, res) {
 
       const html = await rHtml.text();
       if (html.includes("sign_in") || html.length < 1000) {
-        return res.status(401).json({ error: "Sessão Codental expirada" });
+        return res.status(401).json({ error: sessaoExpirada("página caiu no login").message });
       }
 
       const data = { id };
@@ -361,7 +401,7 @@ module.exports = async function handler(req, res) {
         const html = await r.text();
 
         if (html.includes("sign_in") || html.length < 500) {
-          return res.status(401).json({ error: "Sessão Codental expirada" });
+          return res.status(401).json({ error: sessaoExpirada("página caiu no login").message });
         }
 
         const evolutions = [];
@@ -719,6 +759,7 @@ module.exports = async function handler(req, res) {
 
   } catch (e) {
     console.error("[codental]", e.message);
+    if (e.sessaoExpirada) return res.status(503).json({ error: AVISO_SESSAO_EXPIRADA, sessao_expirada: true });
     return res.status(500).json({ error: e.message });
   }
 };
